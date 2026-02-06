@@ -15,42 +15,26 @@
 
 package com.amazonaws.services.iot.client.sample.sampleUtil;
 
-import java.io.BufferedInputStream;
-import java.io.DataInputStream;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.math.BigInteger;
 import java.net.URL;
-import java.security.GeneralSecurityException;
-import java.security.KeyStore;
-import java.security.KeyStoreException;
-import java.security.NoSuchAlgorithmException;
-import java.security.PrivateKey;
-import java.security.SecureRandom;
-import java.security.cert.Certificate;
-import java.security.cert.CertificateException;
-import java.security.cert.CertificateFactory;
-import java.util.List;
+import java.nio.charset.StandardCharsets;
 import java.util.Properties;
 
+import software.amazon.awssdk.crt.CRT;
+import software.amazon.awssdk.crt.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.crt.mqtt.MqttClientConnection;
+import software.amazon.awssdk.crt.mqtt.MqttClientConnectionEvents;
+import software.amazon.awssdk.iot.AwsIotMqttConnectionBuilder;
+
 /**
- * This is a helper class to facilitate reading of the configurations and
- * certificate from the resource files.
+ * Helper class for building AWS IoT MQTT connections using the v2 SDK.
+ * Supports both X.509 certificate-based (mTLS) and WebSocket (IAM credentials)
+ * connection types.
  */
 public class SampleUtil {
+
     private static final String PropertyFile = "aws-iot-sdk-samples.properties";
-
-    public static class KeyStorePasswordPair {
-        public KeyStore keyStore;
-        public String keyPassword;
-
-        public KeyStorePasswordPair(KeyStore keyStore, String keyPassword) {
-            this.keyStore = keyStore;
-            this.keyPassword = keyPassword;
-        }
-    }
 
     public static String getConfig(String name) {
         Properties prop = new Properties();
@@ -64,86 +48,97 @@ public class SampleUtil {
             return null;
         }
         String value = prop.getProperty(name);
-        if (value == null || value.trim().length() == 0) {
-            return null;
-        } else {
-            return value;
-        }
-    }
-
-    public static KeyStorePasswordPair getKeyStorePasswordPair(final String certificateFile, final String privateKeyFile) {
-        return getKeyStorePasswordPair(certificateFile, privateKeyFile, null);
-    }
-
-    public static KeyStorePasswordPair getKeyStorePasswordPair(final String certificateFile, final String privateKeyFile,
-            String keyAlgorithm) {
-        if (certificateFile == null || privateKeyFile == null) {
-            System.out.println("Certificate or private key file missing");
+        if (value == null || value.trim().isEmpty()) {
             return null;
         }
-        System.out.println("Cert file:" +certificateFile + " Private key: "+ privateKeyFile);
-
-        final PrivateKey privateKey = loadPrivateKeyFromFile(privateKeyFile, keyAlgorithm);
-
-        final List<Certificate> certChain = loadCertificatesFromFile(certificateFile);
-
-        if (certChain == null || privateKey == null) return null;
-
-        return getKeyStorePasswordPair(certChain, privateKey);
+        return value;
     }
 
-    public static KeyStorePasswordPair getKeyStorePasswordPair(final List<Certificate> certificates, final PrivateKey privateKey) {
-        KeyStore keyStore;
-        String keyPassword;
+    /**
+     * Build an MQTT connection from command-line arguments.
+     *
+     * For TLS mutual authentication, provide:
+     *   -clientEndpoint, -clientId, -certificateFile, -privateKeyFile
+     *
+     * For WebSocket with IAM credentials, provide:
+     *   -clientEndpoint, -clientId, -awsAccessKeyId, -awsSecretAccessKey
+     *   (optionally -sessionToken)
+     *
+     * If no explicit credentials are provided for WebSocket, the default
+     * credential provider chain (env vars, ~/.aws/credentials, IMDS) is used.
+     */
+    public static MqttClientConnection initConnection(CommandArguments arguments) {
+        String clientEndpoint = arguments.getNotNull("clientEndpoint", getConfig("clientEndpoint"));
+        String clientId = arguments.getNotNull("clientId", getConfig("clientId"));
+        String certificateFile = arguments.get("certificateFile", getConfig("certificateFile"));
+        String privateKeyFile = arguments.get("privateKeyFile", getConfig("privateKeyFile"));
+
+        MqttClientConnectionEvents callbacks = new MqttClientConnectionEvents() {
+            @Override
+            public void onConnectionInterrupted(int errorCode) {
+                if (errorCode != 0) {
+                    System.out.println("Connection interrupted: " + errorCode + " - " + CRT.awsErrorString(errorCode));
+                }
+            }
+
+            @Override
+            public void onConnectionResumed(boolean sessionPresent) {
+                System.out.println("Connection resumed: " + (sessionPresent ? "existing session" : "clean session"));
+            }
+        };
+
+        AwsIotMqttConnectionBuilder builder = null;
         try {
-            keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
-            keyStore.load(null);
+            if (certificateFile != null && privateKeyFile != null) {
+                // MQTT over TLS 1.2 with X.509 certificate-based mutual authentication
+                builder = AwsIotMqttConnectionBuilder.newMtlsBuilderFromPath(certificateFile, privateKeyFile);
+            } else {
+                // MQTT over WebSocket with AWS credentials
+                builder = AwsIotMqttConnectionBuilder.newDefaultBuilder();
+                builder.withWebsockets(true);
+                builder.withWebsocketSigningRegion(extractRegion(clientEndpoint));
 
-            // randomly generated key password for the key in the KeyStore
-            keyPassword = new BigInteger(128, new SecureRandom()).toString(32);
+                String awsAccessKeyId = arguments.get("awsAccessKeyId", getConfig("awsAccessKeyId"));
+                String awsSecretAccessKey = arguments.get("awsSecretAccessKey", getConfig("awsSecretAccessKey"));
+                String sessionToken = arguments.get("sessionToken", getConfig("sessionToken"));
 
-            Certificate[] certChain = new Certificate[certificates.size()];
-            certChain = certificates.toArray(certChain);
-            keyStore.setKeyEntry("alias", privateKey, keyPassword.toCharArray(), certChain);
-        } catch (KeyStoreException | NoSuchAlgorithmException | CertificateException | IOException e) {
-            System.out.println("Failed to create key store");
-            return null;
+                if (awsAccessKeyId != null && awsSecretAccessKey != null) {
+                    StaticCredentialsProvider.StaticCredentialsProviderBuilder credBuilder =
+                        new StaticCredentialsProvider.StaticCredentialsProviderBuilder();
+                    credBuilder.withAccessKeyId(awsAccessKeyId.getBytes(StandardCharsets.UTF_8));
+                    credBuilder.withSecretAccessKey(awsSecretAccessKey.getBytes(StandardCharsets.UTF_8));
+                    if (sessionToken != null) {
+                        credBuilder.withSessionToken(sessionToken.getBytes(StandardCharsets.UTF_8));
+                    }
+                    builder.withWebsocketCredentialsProvider(credBuilder.build());
+                }
+                // If no explicit credentials, the default credential chain is used automatically.
+            }
+
+            builder.withConnectionEventCallbacks(callbacks)
+                   .withEndpoint(clientEndpoint)
+                   .withClientId(clientId)
+                   .withCleanSession(true);
+
+            return builder.build();
+        } finally {
+            if (builder != null) {
+                builder.close();
+            }
         }
-
-        return new KeyStorePasswordPair(keyStore, keyPassword);
     }
 
-    private static List<Certificate> loadCertificatesFromFile(final String filename) {
-        File file = new File(filename);
-        if (!file.exists()) {
-            System.out.println("Certificate file: " + filename + " is not found.");
-            return null;
+    /**
+     * Extract the AWS region from an IoT endpoint.
+     * Endpoint format: &lt;prefix&gt;.iot.&lt;region&gt;.amazonaws.com
+     */
+    static String extractRegion(String endpoint) {
+        String[] parts = endpoint.split("\\.");
+        for (int i = 0; i < parts.length; i++) {
+            if ("iot".equals(parts[i]) && i + 1 < parts.length) {
+                return parts[i + 1];
+            }
         }
-
-        try (BufferedInputStream stream = new BufferedInputStream(new FileInputStream(file))) {
-            final CertificateFactory certFactory = CertificateFactory.getInstance("X.509");
-            return (List<Certificate>) certFactory.generateCertificates(stream);
-        } catch (IOException | CertificateException e) {
-            System.out.println("Failed to load certificate file " + filename);
-        }
-        return null;
+        return "us-east-1";
     }
-
-    private static PrivateKey loadPrivateKeyFromFile(final String filename, final String algorithm) {
-        PrivateKey privateKey = null;
-
-        File file = new File(filename);
-        if (!file.exists()) {
-            System.out.println("Private key file not found: " + filename);
-            return null;
-        }
-        try (DataInputStream stream = new DataInputStream(new FileInputStream(file))) {
-            privateKey = PrivateKeyReader.getPrivateKey(stream, algorithm);
-        } catch (IOException | GeneralSecurityException e) {
-            System.out.println("Failed to load private key from file " + filename);
-        }
-
-        return privateKey;
-    }
-
 }

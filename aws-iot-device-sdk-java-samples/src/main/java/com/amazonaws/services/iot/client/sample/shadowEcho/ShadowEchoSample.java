@@ -15,108 +15,193 @@
 
 package com.amazonaws.services.iot.client.sample.shadowEcho;
 
-import java.io.IOException;
+import java.util.HashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
-import com.amazonaws.services.iot.client.AWSIotMqttClient;
-import com.amazonaws.services.iot.client.AWSIotDevice;
-import com.amazonaws.services.iot.client.AWSIotException;
-import com.amazonaws.services.iot.client.AWSIotTimeoutException;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+
+import software.amazon.awssdk.crt.mqtt.MqttClientConnection;
+import software.amazon.awssdk.crt.mqtt.QualityOfService;
+import software.amazon.awssdk.iot.iotshadow.IotShadowClient;
+import software.amazon.awssdk.iot.iotshadow.model.DeleteShadowRequest;
+import software.amazon.awssdk.iot.iotshadow.model.DeleteShadowSubscriptionRequest;
+import software.amazon.awssdk.iot.iotshadow.model.ErrorResponse;
+import software.amazon.awssdk.iot.iotshadow.model.GetShadowRequest;
+import software.amazon.awssdk.iot.iotshadow.model.GetShadowResponse;
+import software.amazon.awssdk.iot.iotshadow.model.GetShadowSubscriptionRequest;
+import software.amazon.awssdk.iot.iotshadow.model.ShadowState;
+import software.amazon.awssdk.iot.iotshadow.model.UpdateShadowRequest;
+import software.amazon.awssdk.iot.iotshadow.model.UpdateShadowResponse;
+import software.amazon.awssdk.iot.iotshadow.model.UpdateShadowSubscriptionRequest;
+
 import com.amazonaws.services.iot.client.sample.sampleUtil.CommandArguments;
 import com.amazonaws.services.iot.client.sample.sampleUtil.SampleUtil;
-import com.amazonaws.services.iot.client.sample.sampleUtil.SampleUtil.KeyStorePasswordPair;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
- * This example demonstrates how to use {@link AWSIotDevice} to directly access
- * the shadow document.
+ * This example demonstrates how to use the AWS IoT Device SDK v2 to directly
+ * access the shadow document using get/update/delete operations.
+ *
+ * It sends a shadow update with a counter, then retrieves the shadow back,
+ * incrementing the counter each iteration.
  */
 public class ShadowEchoSample {
 
-    private static AWSIotMqttClient awsIotClient;
+    private static final Gson gson = new GsonBuilder().setPrettyPrinting().create();
 
-    public static void setClient(AWSIotMqttClient client) {
-        awsIotClient = client;
-    }
+    private static volatile CompletableFuture<GetShadowResponse> getResponseFuture;
+    private static volatile CompletableFuture<UpdateShadowResponse> updateResponseFuture;
 
-    private static void initClient(CommandArguments arguments) {
-        String clientEndpoint = arguments.getNotNull("clientEndpoint", SampleUtil.getConfig("clientEndpoint"));
-        String clientId = arguments.getNotNull("clientId", SampleUtil.getConfig("clientId"));
-
-        String certificateFile = arguments.get("certificateFile", SampleUtil.getConfig("certificateFile"));
-        String privateKeyFile = arguments.get("privateKeyFile", SampleUtil.getConfig("privateKeyFile"));
-        if (awsIotClient == null && certificateFile != null && privateKeyFile != null) {
-            String algorithm = arguments.get("keyAlgorithm", SampleUtil.getConfig("keyAlgorithm"));
-            KeyStorePasswordPair pair = SampleUtil.getKeyStorePasswordPair(certificateFile, privateKeyFile, algorithm);
-
-            awsIotClient = new AWSIotMqttClient(clientEndpoint, clientId, pair.keyStore, pair.keyPassword);
-        }
-
-        if (awsIotClient == null) {
-            String awsAccessKeyId = arguments.get("awsAccessKeyId", SampleUtil.getConfig("awsAccessKeyId"));
-            String awsSecretAccessKey = arguments.get("awsSecretAccessKey", SampleUtil.getConfig("awsSecretAccessKey"));
-            String sessionToken = arguments.get("sessionToken", SampleUtil.getConfig("sessionToken"));
-
-            if (awsAccessKeyId != null && awsSecretAccessKey != null) {
-                awsIotClient = new AWSIotMqttClient(clientEndpoint, clientId, awsAccessKeyId, awsSecretAccessKey,
-                        sessionToken);
-            }
-        }
-
-        if (awsIotClient == null) {
-            throw new IllegalArgumentException("Failed to construct client due to missing certificate or credentials.");
-        }
-    }
-
-    public static void main(String args[]) throws IOException, AWSIotException, AWSIotTimeoutException,
-            InterruptedException {
+    public static void main(String[] args) throws Exception {
         CommandArguments arguments = CommandArguments.parse(args);
-        initClient(arguments);
-
         String thingName = arguments.getNotNull("thingName", SampleUtil.getConfig("thingName"));
-        AWSIotDevice device = new AWSIotDevice(thingName);
 
-        awsIotClient.attach(device);
-        awsIotClient.connect();
+        MqttClientConnection connection = SampleUtil.initConnection(arguments);
 
-        // Delete existing document if any
-        device.delete();
+        // Connect
+        CompletableFuture<Boolean> connected = connection.connect();
+        connected.get();
+        System.out.println("Connected to AWS IoT.");
 
-        ObjectMapper objectMapper = new ObjectMapper();
-        objectMapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        IotShadowClient shadowClient = new IotShadowClient(connection);
 
-        Thing thing = new Thing();
+        // Subscribe to get shadow accepted/rejected
+        GetShadowSubscriptionRequest getSubReq = new GetShadowSubscriptionRequest();
+        getSubReq.thingName = thingName;
+        shadowClient.SubscribeToGetShadowAccepted(
+            getSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (GetShadowResponse response) -> {
+                CompletableFuture<GetShadowResponse> f = getResponseFuture;
+                if (f != null) {
+                    f.complete(response);
+                }
+            },
+            (Exception ex) -> {
+                System.err.println("Error in get accepted subscription: " + ex.getMessage());
+            }
+        ).get();
+
+        shadowClient.SubscribeToGetShadowRejected(
+            getSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (ErrorResponse error) -> {
+                System.err.println("Get shadow rejected: " + error.code + " - " + error.message);
+                CompletableFuture<GetShadowResponse> f = getResponseFuture;
+                if (f != null) {
+                    f.completeExceptionally(new RuntimeException(error.message));
+                }
+            },
+            (Exception ex) -> {
+                System.err.println("Error in get rejected subscription: " + ex.getMessage());
+            }
+        ).get();
+
+        // Subscribe to update shadow accepted/rejected
+        UpdateShadowSubscriptionRequest updateSubReq = new UpdateShadowSubscriptionRequest();
+        updateSubReq.thingName = thingName;
+        shadowClient.SubscribeToUpdateShadowAccepted(
+            updateSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (UpdateShadowResponse response) -> {
+                CompletableFuture<UpdateShadowResponse> f = updateResponseFuture;
+                if (f != null) {
+                    f.complete(response);
+                }
+            },
+            (Exception ex) -> {
+                System.err.println("Error in update accepted subscription: " + ex.getMessage());
+            }
+        ).get();
+
+        shadowClient.SubscribeToUpdateShadowRejected(
+            updateSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (ErrorResponse error) -> {
+                System.err.println("Update shadow rejected: " + error.code + " - " + error.message);
+                CompletableFuture<UpdateShadowResponse> f = updateResponseFuture;
+                if (f != null) {
+                    f.completeExceptionally(new RuntimeException(error.message));
+                }
+            },
+            (Exception ex) -> {
+                System.err.println("Error in update rejected subscription: " + ex.getMessage());
+            }
+        ).get();
+
+        // Subscribe to delete shadow accepted (for initial cleanup)
+        DeleteShadowSubscriptionRequest deleteSubReq = new DeleteShadowSubscriptionRequest();
+        deleteSubReq.thingName = thingName;
+        shadowClient.SubscribeToDeleteShadowAccepted(
+            deleteSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (response) -> {
+                System.out.println("Shadow deleted successfully.");
+            },
+            (Exception ex) -> {
+                System.err.println("Error in delete subscription: " + ex.getMessage());
+            }
+        ).get();
+
+        System.out.println("Subscriptions established. Starting echo loop...");
+
+        // Delete existing shadow document if any
+        DeleteShadowRequest deleteReq = new DeleteShadowRequest();
+        deleteReq.thingName = thingName;
+        shadowClient.PublishDeleteShadow(deleteReq, QualityOfService.AT_LEAST_ONCE).get();
+        Thread.sleep(1000);
+
+        long counter = 1;
 
         while (true) {
-            long desired = thing.state.desired.counter;
-            thing.state.reported.counter = desired;
-            thing.state.desired.counter = desired + 1;
+            // Update shadow with current counter
+            updateResponseFuture = new CompletableFuture<>();
 
-            String jsonState = objectMapper.writeValueAsString(thing);
+            UpdateShadowRequest updateReq = new UpdateShadowRequest();
+            updateReq.thingName = thingName;
+            updateReq.state = new ShadowState();
+            updateReq.state.reported = new HashMap<>();
+            updateReq.state.reported.put("counter", counter);
+            updateReq.state.desired = new HashMap<>();
+            updateReq.state.desired.put("counter", counter + 1);
+
+            shadowClient.PublishUpdateShadow(updateReq, QualityOfService.AT_LEAST_ONCE).get();
+            System.out.println(System.currentTimeMillis() + ": >>> update counter=" + counter);
 
             try {
-                // Send updated document to the shadow
-                device.update(jsonState);
-                System.out.println(System.currentTimeMillis() + ": >>> " + jsonState);
-            } catch (AWSIotException e) {
-                System.out.println(System.currentTimeMillis() + ": update failed for " + jsonState);
+                UpdateShadowResponse updateResp = updateResponseFuture.get(10, TimeUnit.SECONDS);
+                System.out.println(System.currentTimeMillis() + ": update accepted, version=" + updateResp.version);
+            } catch (Exception e) {
+                System.out.println(System.currentTimeMillis() + ": update failed: " + e.getMessage());
+                Thread.sleep(1000);
                 continue;
             }
 
-            try {
-                // Retrieve updated document from the shadow
-                String shadowState = device.get();
-                System.out.println(System.currentTimeMillis() + ": <<< " + shadowState);
+            // Get the shadow back
+            getResponseFuture = new CompletableFuture<>();
 
-                thing = objectMapper.readValue(shadowState, Thing.class);
-            } catch (AWSIotException e) {
-                System.out.println(System.currentTimeMillis() + ": get failed for " + jsonState);
-                continue;
+            GetShadowRequest getReq = new GetShadowRequest();
+            getReq.thingName = thingName;
+            shadowClient.PublishGetShadow(getReq, QualityOfService.AT_LEAST_ONCE).get();
+
+            try {
+                GetShadowResponse getResp = getResponseFuture.get(10, TimeUnit.SECONDS);
+                System.out.println(System.currentTimeMillis() + ": <<< " + gson.toJson(getResp));
+
+                // Extract counter from desired state for next iteration
+                if (getResp.state != null && getResp.state.desired != null) {
+                    Object counterObj = getResp.state.desired.get("counter");
+                    if (counterObj instanceof Number) {
+                        counter = ((Number) counterObj).longValue();
+                    }
+                }
+            } catch (Exception e) {
+                System.out.println(System.currentTimeMillis() + ": get failed: " + e.getMessage());
+                counter++;
             }
 
             Thread.sleep(1000);
         }
-
     }
-
 }

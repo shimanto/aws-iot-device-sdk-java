@@ -15,86 +15,119 @@
 
 package com.amazonaws.services.iot.client.sample.shadow;
 
-import com.amazonaws.services.iot.client.AWSIotConnectionStatus;
-import com.amazonaws.services.iot.client.AWSIotDevice;
-import com.amazonaws.services.iot.client.AWSIotException;
-import com.amazonaws.services.iot.client.AWSIotMessage;
-import com.amazonaws.services.iot.client.AWSIotMqttClient;
-import com.amazonaws.services.iot.client.AWSIotQos;
+import java.util.HashMap;
+import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+
+import software.amazon.awssdk.crt.mqtt.MqttClientConnection;
+import software.amazon.awssdk.crt.mqtt.QualityOfService;
+import software.amazon.awssdk.iot.iotshadow.IotShadowClient;
+import software.amazon.awssdk.iot.iotshadow.model.ShadowDeltaUpdatedEvent;
+import software.amazon.awssdk.iot.iotshadow.model.ShadowDeltaUpdatedSubscriptionRequest;
+import software.amazon.awssdk.iot.iotshadow.model.ShadowState;
+import software.amazon.awssdk.iot.iotshadow.model.UpdateShadowRequest;
+import software.amazon.awssdk.iot.iotshadow.model.UpdateShadowSubscriptionRequest;
+
 import com.amazonaws.services.iot.client.sample.sampleUtil.CommandArguments;
 import com.amazonaws.services.iot.client.sample.sampleUtil.SampleUtil;
-import com.amazonaws.services.iot.client.sample.sampleUtil.SampleUtil.KeyStorePasswordPair;
 
 /**
- * This example demonstrates how to use {@link AWSIotMqttClient} and a derived
- * {@link AWSIotDevice} to keep the device connected with its shadow in the
- * cloud. This is the recommended way of accessing a shadow and keeping it
- * synchronized with the device. The only thing the application needs to provide
- * in the derived class is the annotated device properties and their
- * corresponding getter and setter methods.
+ * This example demonstrates how to use the AWS IoT Device SDK v2 shadow service
+ * to keep a device synchronized with its shadow in the cloud.
+ *
+ * The device has two properties: windowOpen (boolean) and roomTemperature (float).
+ * The device periodically reports its state to the shadow. When the desired state
+ * changes (e.g., via the AWS IoT console), the delta callback is invoked and
+ * the device updates its local state accordingly.
  */
 public class ShadowSample {
 
-    private static AWSIotMqttClient awsIotClient;
+    private static final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+    private static final Random random = new Random();
 
-    public static void setClient(AWSIotMqttClient client) {
-        awsIotClient = client;
-    }
+    // Local device state
+    private static volatile boolean windowOpen = false;
+    private static volatile float roomTemperature = 22.0f;
 
-    private static void initClient(CommandArguments arguments) {
-        String clientEndpoint = arguments.getNotNull("clientEndpoint", SampleUtil.getConfig("clientEndpoint"));
-        String clientId = arguments.getNotNull("clientId", SampleUtil.getConfig("clientId"));
-
-        String certificateFile = arguments.get("certificateFile", SampleUtil.getConfig("certificateFile"));
-        String privateKeyFile = arguments.get("privateKeyFile", SampleUtil.getConfig("privateKeyFile"));
-        if (awsIotClient == null && certificateFile != null && privateKeyFile != null) {
-            String algorithm = arguments.get("keyAlgorithm", SampleUtil.getConfig("keyAlgorithm"));
-            KeyStorePasswordPair pair = SampleUtil.getKeyStorePasswordPair(certificateFile, privateKeyFile, algorithm);
-
-            awsIotClient = new AWSIotMqttClient(clientEndpoint, clientId, pair.keyStore, pair.keyPassword);
-        }
-
-        if (awsIotClient == null) {
-            String awsAccessKeyId = arguments.get("awsAccessKeyId", SampleUtil.getConfig("awsAccessKeyId"));
-            String awsSecretAccessKey = arguments.get("awsSecretAccessKey", SampleUtil.getConfig("awsSecretAccessKey"));
-            String sessionToken = arguments.get("sessionToken", SampleUtil.getConfig("sessionToken"));
-
-            if (awsAccessKeyId != null && awsSecretAccessKey != null) {
-                awsIotClient = new AWSIotMqttClient(clientEndpoint, clientId, awsAccessKeyId, awsSecretAccessKey,
-                        sessionToken);
-            }
-        }
-
-        if (awsIotClient == null) {
-            throw new IllegalArgumentException("Failed to construct client due to missing certificate or credentials.");
-        }
-    }
-
-    public static void main(String args[]) throws InterruptedException, AWSIotException {
+    public static void main(String[] args) throws Exception {
         CommandArguments arguments = CommandArguments.parse(args);
-        initClient(arguments);
-
-        awsIotClient.setWillMessage(new AWSIotMessage("client/disconnect", AWSIotQos.QOS0, awsIotClient.getClientId()));
-
         String thingName = arguments.getNotNull("thingName", SampleUtil.getConfig("thingName"));
-        ConnectedWindow connectedWindow = new ConnectedWindow(thingName);
 
-        awsIotClient.attach(connectedWindow);
-        awsIotClient.connect();
+        MqttClientConnection connection = SampleUtil.initConnection(arguments);
 
-        // Delete existing document if any
-        connectedWindow.delete();
+        // Connect
+        CompletableFuture<Boolean> connected = connection.connect();
+        connected.get();
+        System.out.println("Connected to AWS IoT.");
 
-        AWSIotConnectionStatus status = AWSIotConnectionStatus.DISCONNECTED;
-        while (true) {
-            AWSIotConnectionStatus newStatus = awsIotClient.getConnectionStatus();
-            if (!status.equals(newStatus)) {
-                System.out.println(System.currentTimeMillis() + " Connection status changed to " + newStatus);
-                status = newStatus;
+        IotShadowClient shadowClient = new IotShadowClient(connection);
+
+        // Subscribe to shadow delta events (fired when desired != reported)
+        ShadowDeltaUpdatedSubscriptionRequest deltaSubReq = new ShadowDeltaUpdatedSubscriptionRequest();
+        deltaSubReq.thingName = thingName;
+        shadowClient.SubscribeToShadowDeltaUpdatedEvents(
+            deltaSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (ShadowDeltaUpdatedEvent event) -> {
+                System.out.println(System.currentTimeMillis() + " <<< Shadow delta received:");
+                System.out.println(gson.toJson(event.state));
+
+                if (event.state != null) {
+                    Object windowValue = event.state.get("windowOpen");
+                    if (windowValue instanceof Boolean) {
+                        windowOpen = (Boolean) windowValue;
+                        System.out.println(System.currentTimeMillis()
+                            + " <<< desired window state: " + (windowOpen ? "open" : "closed"));
+                    }
+                }
+            },
+            (Exception ex) -> {
+                System.err.println("Error in delta subscription: " + ex.getMessage());
             }
+        ).get();
+        System.out.println("Subscribed to shadow delta events for " + thingName);
 
-            Thread.sleep(1000);
+        // Subscribe to update accepted (to confirm our reports)
+        UpdateShadowSubscriptionRequest updateSubReq = new UpdateShadowSubscriptionRequest();
+        updateSubReq.thingName = thingName;
+        shadowClient.SubscribeToUpdateShadowAccepted(
+            updateSubReq,
+            QualityOfService.AT_LEAST_ONCE,
+            (response) -> {
+                System.out.println(System.currentTimeMillis() + " Shadow update accepted, version: " + response.version);
+            },
+            (Exception ex) -> {
+                System.err.println("Error in update accepted subscription: " + ex.getMessage());
+            }
+        ).get();
+
+        // Periodically report device state to the shadow
+        System.out.println("Starting device state reporting loop...");
+        while (true) {
+            // Simulate reading sensor data
+            float minTemperature = 20.0f;
+            float maxTemperature = 85.0f;
+            roomTemperature = random.nextFloat() * (maxTemperature - minTemperature) + minTemperature;
+
+            System.out.println(System.currentTimeMillis()
+                + " >>> reported window state: " + (windowOpen ? "open" : "closed"));
+            System.out.println(System.currentTimeMillis()
+                + " >>> reported room temperature: " + roomTemperature);
+
+            // Build and publish the shadow update
+            UpdateShadowRequest updateReq = new UpdateShadowRequest();
+            updateReq.thingName = thingName;
+            updateReq.state = new ShadowState();
+            updateReq.state.reported = new HashMap<>();
+            updateReq.state.reported.put("windowOpen", windowOpen);
+            updateReq.state.reported.put("roomTemperature", roomTemperature);
+
+            shadowClient.PublishUpdateShadow(updateReq, QualityOfService.AT_LEAST_ONCE).get();
+
+            Thread.sleep(3000);
         }
     }
-
 }
